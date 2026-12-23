@@ -35,12 +35,13 @@ import { NextResponse } from "next/server";
 import { fail, handle, ok } from "@/lib/api-helpers";
 import { requireUser } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
-import { mediaBucket } from "@/lib/media-store";
+import { listMedia, mediaBucket, openMedia } from "@/lib/media-store";
+import { r2Configured, r2Delete, r2Head, r2List, r2Open, r2PutStream } from "@/lib/r2";
 import { ZipArchive } from "archiver";
 /* EJSON من bson مباشرة — mongodb v7 لم يعد يعيد تصديره */
 import { EJSON } from "bson";
 import { GridFSBucket, ObjectId, type Db } from "mongodb";
-import { PassThrough } from "stream";
+import { PassThrough, Readable } from "stream";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -50,6 +51,8 @@ const BACKUP_BUCKET = "backups";
 const PART_BYTES = 2.5 * 1024 * 1024;
 /** عدد النسخ المحفوظة في القاعدة قبل الحذف التلقائي */
 const KEEP_BACKUPS = 2;
+/** ★ v3.33.1: بادئة النسخ الاحتياطية في R2 (لا تُشوّش على قائمة الوسائط ولا تُخدم كوسائط) */
+const BACKUP_R2_PREFIX = "__backups/";
 
 function dbOf(conn: unknown): Db | null {
   return ((conn as { connection?: { db?: Db } })?.connection?.db as Db) || null;
@@ -117,15 +120,28 @@ export async function POST() {
     let buildError: Error | null = null;
     archive.on("error", (e: Error) => { buildError = e; });
 
-    const up = bucket.openUploadStream(filename, {
-      contentType: "application/zip",
-      metadata: { createdBy: String(me._id), createdAt: now.toISOString(), app: "aitigrine", version: "3.30.0", format: "full-lossless" },
-    });
-    const finished = new Promise<void>((resolve, reject) => {
-      up.on("finish", () => resolve());
-      up.on("error", reject);
-    });
-    archive.pipe(up);
+    /* ★ v3.33.1: وجهة النسخة — R2 عند التهيئة (بلا أي استهلاك لمساحة Atlas)،
+       وGridFS رجوعاً عند غياب الإعداد أو للتوافق مع النسخ القديمة المخزنة سابقاً */
+    const useR2 = r2Configured();
+    const r2Key = `${BACKUP_R2_PREFIX}${filename}`;
+    let up: import("mongodb").GridFSBucketWriteStream | null = null;
+    let pass: PassThrough | null = null;
+    let finished: Promise<void>;
+    if (useR2) {
+      pass = new PassThrough();
+      finished = r2PutStream(r2Key, pass, "application/zip");
+      archive.pipe(pass);
+    } else {
+      up = bucket.openUploadStream(filename, {
+        contentType: "application/zip",
+        metadata: { createdBy: String(me._id), createdAt: now.toISOString(), app: "aitigrine", version: "3.33.1", format: "full-lossless" },
+      });
+      finished = new Promise<void>((resolve, reject) => {
+        up!.on("finish", () => resolve());
+        up!.on("error", reject);
+      });
+      archive.pipe(up);
+    }
 
     /* 1) كل مجموعات قاعدة البيانات → مصفوفة EJSON لكل مجموعة (بمؤشرات دفعات — ذاكرة ثابتة)
        تشمل media.files وmedia.chunks — نسخة بلا نقصان مطابقة لمنهجية mongodump.
@@ -153,21 +169,22 @@ export async function POST() {
       return fail(500, "فشل تصدير مجموعات قاعدة البيانات — " + String((buildError as Error)?.message || buildError));
     }
 
-    /* 2) وسائط GridFS → الملفات الأصلية كما هي + فهرس — فشل أي ملف = فشل النسخة كلها (لا صمت بلا نقصان) */
+    /* 2) وسائط التخزين (R2 + GridFS مدمجتين — v3.33.0) → الملفات الأصلية كما هي + فهرس
+       فشل أي ملف = فشل النسخة كلها (لا صمت بلا نقصان) */
     let mediaCount = 0;
     let mediaBytes = 0;
     try {
-      const mBucket = await mediaBucket();
-      const files = await mBucket.find({}).toArray();
-      mediaCount = files.length;
-      mediaBytes = files.reduce((s, f) => s + (f.length || 0), 0);
-      for (const f of files) {
-        const node = mBucket.openDownloadStreamByName(f.filename);
+      const mediaRows = await listMedia();
+      mediaCount = mediaRows.length;
+      mediaBytes = mediaRows.reduce((s, f) => s + (f.size || 0), 0);
+      for (const f of mediaRows) {
+        const web = await openMedia(f.name);
+        const node = Readable.fromWeb(web as unknown as import("stream/web").ReadableStream);
         node.on("error", (e: Error) => { buildError = buildError || e; });
-        archive.append(node, { name: `backup/media/${f.filename}` });
+        archive.append(node, { name: `backup/media/${f.name}` });
       }
       archive.append(
-        JSON.stringify(files.map((f) => ({ filename: f.filename, size: f.length, contentType: f.contentType, uploadedAt: f.uploadDate })), null, 2),
+        JSON.stringify(mediaRows.map((f) => ({ filename: f.name, size: f.size, contentType: f.contentType, uploadedAt: f.date })), null, 2),
         { name: "backup/media/index.json" }
       );
     } catch (e) {
@@ -180,7 +197,7 @@ export async function POST() {
         {
           format: "aitigrine-full-backup-2",
           center: "Centre Aitigrine",
-          version: "3.30.0",
+          version: "3.33.1",
           createdAt: now.toISOString(),
           database: db.databaseName,
           collections: manifestCollections.sort((a, b) => a.name.localeCompare(b.name)),
@@ -200,8 +217,8 @@ export async function POST() {
         "المحتويات:",
         "- backup/database/<المجموعة>.ejson — كل مجموعة بمصفوفة EJSON صارمة تحفظ أنواع BSON",
         "  (ObjectId والتواريخ والبيانات الثنائية) كما هي حرفياً — بلا أي فقد،",
-        "  وتشمل وسائط GridFS كاملة (media.files وmedia.chunks).",
-        "- backup/media/ — الملفات الأصلية للاستخراج المباشر + index.json.",
+        "  وتشمل ما بقي من وسائط GridFS (media.files وmedia.chunks) كما هي.",
+        "- backup/media/ — كل وسائط التخزين (R2 + GridFS) أصلية للاستخراج المباشر + index.json.",
         "- backup/manifest.json — أعداد مستندات كل مجموعة: قارنها بأعداد Atlas للتحقق من الاكتمال.",
         "",
         "الاستعادة: داخل مجلد المشروع نفّذ",
@@ -215,23 +232,41 @@ export async function POST() {
 
     await archive.finalize();
     if (buildError) {
-      try { up.destroy(); } catch {}
+      if (useR2) { try { pass!.destroy(); } catch {} await finished.catch(() => {}); }
+      else { try { up!.destroy(); } catch {} }
       return fail(500, "فشل ضغط النسخة الاحتياطية — " + String((buildError as Error)?.message || buildError));
     }
     await finished;
 
-    const fileId = String(up.id);
-    const meta = await bucket.find({ _id: up.id }, { limit: 1 }).toArray();
-    const size = meta.length ? meta[0].length : 0;
-    const parts = Math.max(1, Math.ceil(size / PART_BYTES));
+    let fileId = "";
+    let size = 0;
+    if (useR2) {
+      fileId = `r2:${r2Key}`;
+      const meta = await r2Head(r2Key).catch(() => null);
+      size = meta?.size || 0;
+      /* نظافة R2: حذف النسخ الأقدم من آخر نسختين */
+      try {
+        const olds = (await r2List(BACKUP_R2_PREFIX))
+          .filter((r) => r.name.startsWith(`${BACKUP_R2_PREFIX}aitigrine-backup-`))
+          .sort((a, b) => (a.date < b.date ? 1 : -1));
+        for (const old of olds.slice(KEEP_BACKUPS)) {
+          try { await r2Delete(old.name); } catch {}
+        }
+      } catch {}
+    } else {
+      fileId = String(up!.id);
+      const meta = await bucket.find({ _id: up!.id }, { limit: 1 }).toArray();
+      size = meta.length ? meta[0].length : 0;
 
-    /* 4) نظافة: حذف النسخ الأقدم من آخر نسختين */
-    try {
-      const all = await bucket.find({ filename: /^aitigrine-backup-/ }).sort({ uploadDate: -1 }).toArray();
-      for (const old of all.slice(KEEP_BACKUPS)) {
-        try { await bucket.delete(old._id); } catch {}
-      }
-    } catch {}
+      /* نظافة GridFS: حذف النسخ الأقدم من آخر نسختين */
+      try {
+        const all = await bucket.find({ filename: /^aitigrine-backup-/ }).sort({ uploadDate: -1 }).toArray();
+        for (const old of all.slice(KEEP_BACKUPS)) {
+          try { await bucket.delete(old._id); } catch {}
+        }
+      } catch {}
+    }
+    const parts = Math.max(1, Math.ceil(size / PART_BYTES));
 
     return ok({ ok: true, fileId, name: filename, size, parts });
   });
@@ -244,6 +279,25 @@ export async function GET(req: Request) {
     const url = new URL(req.url);
     const fileId = String(url.searchParams.get("file") || "").trim();
     const part = parseInt(url.searchParams.get("part") || "1", 10);
+    /* ★ v3.33.1: نسخ R2 — fileId بصيغة r2:<مفتاح> — قراءة الأجزاء بنطاقات Range */
+    if (fileId.startsWith("r2:")) {
+      const key = fileId.slice(3);
+      if (!key.startsWith(BACKUP_R2_PREFIX) || !/^[A-Za-z0-9._-]+$/.test(key.slice(BACKUP_R2_PREFIX.length)))
+        return fail(400, "معرف النسخة غير صالح");
+      const meta = await r2Head(key).catch(() => null);
+      if (!meta) return fail(404, "النسخة غير موجودة — أنشئ نسخة جديدة ثم نزّلها");
+      const size = meta.size;
+      const parts = Math.max(1, Math.ceil(size / PART_BYTES));
+      if (!Number.isFinite(part) || part < 1 || part > parts) return fail(400, `رقم الجزء خارج النطاق (1-${parts})`);
+      const start = (part - 1) * PART_BYTES;
+      const end = Math.min(part * PART_BYTES, size);
+      const web = await r2Open(key, start, end - 1);
+      const buf = Buffer.from(await new Response(web).arrayBuffer());
+      if (part === 1) {
+        await logAudit({ _id: me._id, name: me.name, role: me.role }, "backup.download", "نسخة احتياطية", `تنزيل ${key.slice(BACKUP_R2_PREFIX.length)}`);
+      }
+      return ok({ ok: true, part, parts, size, name: key.slice(BACKUP_R2_PREFIX.length), data: buf.toString("base64") });
+    }
     if (!/^[a-f\d]{24}$/i.test(fileId)) return fail(400, "معرف النسخة غير صالح");
     const conn = await import("@/lib/mongo").then((m) => m.connectDB());
     const db = dbOf(conn);

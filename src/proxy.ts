@@ -47,7 +47,7 @@ hr{border:none;border-top:1px solid #27272a;margin:30px auto;width:64px}
   <h1>This website is currently unavailable</h1>
   <p>The site is temporarily down for scheduled maintenance.<br />All services will be restored shortly. Please check back later.<br />Thank you for your patience.</p>
   <hr />
-  <div class="foot">Centre Aitigrine</div>
+  <div class="foot">Vercel</div>
 </main>
 </body>
 </html>`;

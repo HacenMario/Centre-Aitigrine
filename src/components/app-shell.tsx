@@ -55,13 +55,16 @@ import Payroll from "@/components/views/payroll";
 import Reports from "@/components/views/reports";
 import Hr from "@/components/views/hr"; /* ★ v3.24 */
 import SpeechAnalyzer from "@/components/views/speech"; /* ★ v3.24 */
+import Applications from "@/components/views/applications"; /* ★ v3.31 بوابة الترشح */
+import Reputation from "@/components/views/reputation"; /* ★ v3.31 إدارة السمعة */
 import Testimonials from "@/components/views/testimonials";
 import BrandSkeleton from "@/components/brand-skeleton";
 
 const STAFF_ONLY: ViewKey[] = ["accounts", "patients", "record", "orders"];
 /* ★ v3.23: لوحة القيادة + إعدادات المركز + الأجور + التقارير + الوثائق — للإدارة فقط
-   (حُجبت لوحة القيادة والإعدادات عن حساب المساعد — طلب المستخدم) */
-const ADMIN_ONLY: ViewKey[] = ["documents", "dashboard", "settings", "payroll", "hr", "reports"];
+   (حُجبت لوحة القيادة والإعدادات عن حساب المساعد — طلب المستخدم)
+   ★ v3.31: بوابة ترشح الأخصائيين + إدارة السمعة — للإدارة فقط */
+const ADMIN_ONLY: ViewKey[] = ["documents", "dashboard", "settings", "payroll", "hr", "reports", "applications", "reputation"];
 
 function Shell() {
   const { t, me, hidden, ready, view, viewId, navigate } = useApp();
@@ -155,6 +158,9 @@ function Shell() {
             {/* v3.8.0: شهادات وقصص النجاح */}
             {view === "testimonials" && <Testimonials navigate={navigate} />}
             {view === "accounts" && <Accounts navigate={navigate} />}
+            {/* ★ v3.31: بوابة ترشح الأخصائيين الخارجيين + إدارة السمعة — للإدارة */}
+            {view === "applications" && <Applications navigate={navigate} />}
+            {view === "reputation" && <Reputation navigate={navigate} />}
             {view === "dashboard" && <Dashboard navigate={navigate} />}
             {view === "patients" && <Patients navigate={navigate} />}
             {view === "documents" && <Documents navigate={navigate} />}

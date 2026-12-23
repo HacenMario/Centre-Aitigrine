@@ -41,6 +41,8 @@ import {
   CircleUserRound,
   Brain,
   KeyRound,
+  UserPlus,
+  HeartHandshake,
   LogIn,
   LogOut,
   UserRound,
@@ -90,6 +92,8 @@ export const NAV_ICONS: Record<string, LucideIcon> = {
   CircleUserRound,
   Brain,
   KeyRound,
+  UserPlus,
+  HeartHandshake,
 };
 const ICONS = NAV_ICONS;
 

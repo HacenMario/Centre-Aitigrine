@@ -42,6 +42,7 @@ import { toast } from "sonner";
 import { TriInput, TriTextarea, triFrom, flattenTri, pickTri, TRI3 } from "@/components/tri-input";
 import FullImage from "@/components/full-image";
 import PdfFlipbook from "@/components/pdf-flipbook";
+import { uploadPdfToMedia } from "@/lib/upload-chunked";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
@@ -744,25 +745,29 @@ function EbookEditor({ ebook, onChange, onDone }: { ebook: Partial<Ebook> | null
   const { t } = useApp();
   const [busy, setBusy] = useState(false);
   const [full, setFull] = useState<Partial<Ebook> | null>(ebook);
-  /* ★ v3.25: رفع ملف PDF إلى GridFS — القارئ التفاعلي يقرأه داخل الموقع */
+  /* ★ v3.25: رفع ملف PDF إلى GridFS — القارئ التفاعلي يقرأه داخل الموقع
+     ★ v3.32.2: رفع ذكي يتجاوز حد جسم الطلب في الاستضافة (~4.5MB) — الملف الكبير
+     يُقسَّم قطعاً 3MB ويرفع طلباً طلباً ثم يُجمَّع تدفّقياً: كل PDF ينجح أياً كان حجمه
+     مع نسبة تقدّم حيّة واستئناف القطع الناقصة تلقائياً */
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfPct, setPdfPct] = useState<number | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
 
-  const pickPdf = async (f: File) => {
+  const pickPdf = (f: File) => {
     setPdfBusy(true);
-    try {
-      const fd = new FormData();
-      fd.append("file", f);
-      const r = await fetch("/api/media", { method: "POST", body: fd });
-      const j = await r.json().catch(() => null);
-      if (r.ok && j?.url) {
-        upd({ pdfUrl: String(j.url) });
+    setPdfPct(0);
+    uploadPdfToMedia(f, (pct) => setPdfPct(pct))
+      .then((url) => {
+        upd({ pdfUrl: url });
         toast.success(t("eb.pdfUploaded"));
-      } else toast.error(j?.error || t("common.error"), { duration: 6000 });
-    } catch {
-      toast.error(t("err.conn"));
-    }
-    setPdfBusy(false);
+      })
+      .catch((err: unknown) => {
+        toast.error((err as Error)?.message || t("common.error"), { duration: 6000 });
+      })
+      .finally(() => {
+        setPdfBusy(false);
+        setPdfPct(null);
+      });
   };
 
   /* ★ v3.20: تعديل كتاب موجود = جلب كامل أولاً (القائمة خالية من blocks عمداً) */
@@ -854,8 +859,15 @@ function EbookEditor({ ebook, onChange, onDone }: { ebook: Partial<Ebook> | null
         ) : (
           <Button type="button" variant="outline" onClick={() => pdfInputRef.current?.click()}
             disabled={pdfBusy} className="h-11 w-full gap-2 rounded-xl border-dashed border-primary/40 text-primary">
-            {pdfBusy ? <><Loader2 className="h-4 w-4 animate-spin" /> {t("eb.pdfUploading")}</> : <><FileText className="h-4 w-4" /> {t("eb.pdfPick")}</>}
+            {pdfBusy ? <><Loader2 className="h-4 w-4 animate-spin" /> {pdfPct !== null ? `${t("eb.pdfUploading")} ${pdfPct}%` : t("eb.pdfUploading")}</> : <><FileText className="h-4 w-4" /> {t("eb.pdfPick")}</>}
           </Button>
+        )}
+        {/* ★ v3.32: شريط تقدّم حيّ لرفع PDF — مهما كان حجم الكتاب */}
+        {pdfBusy && pdfPct !== null && (
+          <div className="h-2 w-full overflow-hidden rounded-full bg-primary/15">
+            <div className="h-full rounded-full bg-gradient-to-r from-primary to-primary/80 transition-all"
+              style={{ width: `${Math.max(4, pdfPct)}%` }} />
+          </div>
         )}
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-1.5">
